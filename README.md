@@ -14,7 +14,14 @@ Async-native message port system that replaces `blocking_lock()` deadlock risks 
 | `ChannelPort` | `tokio::mpsc` paired ports (the core fix) |
 | `BroadcastPort` | Fan-out to multiple subscribers |
 | `MultiplexPort` | Unified receive across multiple ports |
-| `BufferedPort` | Overflow-protected buffer wrapper |
+| `BufferedPort` | Outgoing queue with overflow strategies; moves on during later calls, or `flush().await` |
+
+## Install
+
+```toml
+[dependencies]
+lau-port-v2 = "0.2.0"
+```
 
 ## Usage
 
@@ -30,6 +37,8 @@ async fn main() {
     println!("Got: {}", msg.content);
 }
 ```
+
+`send` on a `ChannelPort` waits for room. `try_send` does not. `BroadcastPort` never waits: a full subscriber misses the message, and `stats().dropped` counts it.
 
 ## License
 

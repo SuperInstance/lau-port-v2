@@ -8,11 +8,15 @@
 //! - [`ChannelPort`] — tokio::mpsc paired ports (the fix for `blocking_lock`)
 //! - [`BroadcastPort`] — fan-out to multiple subscribers
 //! - [`MultiplexPort`] — poll multiple ports from one interface
-//! - [`BufferedPort`] — overflow-protected buffer wrapper
+//! - [`BufferedPort`] — outgoing queue with overflow strategies
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::Duration;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -54,7 +58,8 @@ impl std::error::Error for PortError {}
 // MessagePriority
 // ---------------------------------------------------------------------------
 
-/// Message priority level. Higher priority sorts first.
+/// Message priority level, ordered `Low < Normal < High < Critical`.
+/// No port in this crate reorders messages by priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MessagePriority {
     Low = 0,
@@ -162,6 +167,9 @@ impl PortStats {
 /// Async-native message port. No `blocking_lock()` anywhere.
 #[async_trait]
 pub trait AsyncPort: Send + Sync {
+    /// Hand a message over without waiting. `Ok(Some(message))` gives it
+    /// back because there is no room.
+    fn try_send(&mut self, message: PortMessage) -> Result<Option<PortMessage>, PortError>;
     /// Send a message through the port.
     async fn send(&mut self, message: PortMessage) -> Result<(), PortError>;
     /// Receive the next message, waiting if necessary.
@@ -184,7 +192,7 @@ pub trait AsyncPort: Send + Sync {
 ///
 /// Create with [`ChannelPort::pair`].
 pub struct ChannelPort {
-    tx: mpsc::Sender<PortMessage>,
+    tx: Option<mpsc::Sender<PortMessage>>,
     rx: mpsc::Receiver<PortMessage>,
     endpoint_name: String,
     active: bool,
@@ -193,18 +201,19 @@ pub struct ChannelPort {
 
 impl ChannelPort {
     /// Create a paired (A→B, B→A) channel port pair with the given per-direction capacity.
+    /// A capacity of 0 becomes 1; very large values are capped at tokio's maximum.
     pub fn pair(capacity: usize) -> (Self, Self) {
-        let (tx_a, rx_b) = mpsc::channel(capacity);
-        let (tx_b, rx_a) = mpsc::channel(capacity);
+        let (tx_a, rx_b) = mpsc::channel(clamp_capacity(capacity));
+        let (tx_b, rx_a) = mpsc::channel(clamp_capacity(capacity));
         let a = Self {
-            tx: tx_a,
+            tx: Some(tx_a),
             rx: rx_a,
             endpoint_name: "channel-a".into(),
             active: true,
             stats: PortStats::new(),
         };
         let b = Self {
-            tx: tx_b,
+            tx: Some(tx_b),
             rx: rx_b,
             endpoint_name: "channel-b".into(),
             active: true,
@@ -215,17 +224,17 @@ impl ChannelPort {
 
     /// Create a pair with custom endpoint names.
     pub fn pair_named(capacity: usize, name_a: &str, name_b: &str) -> (Self, Self) {
-        let (tx_a, rx_b) = mpsc::channel(capacity);
-        let (tx_b, rx_a) = mpsc::channel(capacity);
+        let (tx_a, rx_b) = mpsc::channel(clamp_capacity(capacity));
+        let (tx_b, rx_a) = mpsc::channel(clamp_capacity(capacity));
         let a = Self {
-            tx: tx_a,
+            tx: Some(tx_a),
             rx: rx_a,
             endpoint_name: name_a.into(),
             active: true,
             stats: PortStats::new(),
         };
         let b = Self {
-            tx: tx_b,
+            tx: Some(tx_b),
             rx: rx_b,
             endpoint_name: name_b.into(),
             active: true,
@@ -240,20 +249,44 @@ impl ChannelPort {
     }
 }
 
+fn clamp_capacity(capacity: usize) -> usize {
+    capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS)
+}
+
 #[async_trait]
 impl AsyncPort for ChannelPort {
-    async fn send(&mut self, message: PortMessage) -> Result<(), PortError> {
-        if !self.active {
-            return Err(PortError::Closed);
+    fn try_send(&mut self, message: PortMessage) -> Result<Option<PortMessage>, PortError> {
+        let tx = match (&self.tx, self.active) {
+            (Some(tx), true) => tx,
+            _ => return Err(PortError::Closed),
+        };
+        match tx.try_send(message) {
+            Ok(()) => {
+                self.stats.sent += 1;
+                self.stats.last_activity = Some(now_millis());
+                Ok(None)
+            }
+            Err(mpsc::error::TrySendError::Full(m)) => Ok(Some(m)),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.stats.errors += 1;
+                Err(PortError::Disconnected)
+            }
         }
-        match self.tx.send(message).await {
+    }
+
+    async fn send(&mut self, message: PortMessage) -> Result<(), PortError> {
+        let tx = match (&self.tx, self.active) {
+            (Some(tx), true) => tx,
+            _ => return Err(PortError::Closed),
+        };
+        match tx.send(message).await {
             Ok(()) => {
                 self.stats.sent += 1;
                 self.stats.last_activity = Some(now_millis());
                 Ok(())
             }
+            // Messages the peer sent before leaving can still be received.
             Err(_) => {
-                self.active = false;
                 self.stats.errors += 1;
                 Err(PortError::Disconnected)
             }
@@ -305,6 +338,8 @@ impl AsyncPort for ChannelPort {
 
     async fn close(&mut self) -> Result<(), PortError> {
         self.active = false;
+        self.tx = None; // the peer sees the end of the stream
+        self.rx.close();
         Ok(())
     }
 }
@@ -352,26 +387,33 @@ impl BroadcastPort {
 
 #[async_trait]
 impl AsyncPort for BroadcastPort {
-    async fn send(&mut self, message: PortMessage) -> Result<(), PortError> {
+    /// Never waits: a full subscriber misses the message, counted in `dropped`.
+    fn try_send(&mut self, message: PortMessage) -> Result<Option<PortMessage>, PortError> {
         if !self.active {
             return Err(PortError::Closed);
         }
         // Retain only live subscribers.
-        let mut sent_count = 0u64;
-        self.subscribers.retain(|tx| {
-            if tx.try_send(message.clone()).is_ok() {
-                sent_count += 1;
-                true
-            } else if tx.is_closed() {
-                false
-            } else {
-                // Channel full — count as dropped.
-                true
-            }
-        });
-        self.stats.sent += sent_count;
+        let (mut sent, mut dropped) = (0u64, 0u64);
+        self.subscribers
+            .retain(|tx| match tx.try_send(message.clone()) {
+                Ok(()) => {
+                    sent += 1;
+                    true
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    dropped += 1;
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            });
+        self.stats.sent += sent;
+        self.stats.dropped += dropped;
         self.stats.last_activity = Some(now_millis());
-        Ok(())
+        Ok(None)
+    }
+
+    async fn send(&mut self, message: PortMessage) -> Result<(), PortError> {
+        self.try_send(message).map(|_| ())
     }
 
     async fn receive(&mut self) -> Result<Option<PortMessage>, PortError> {
@@ -406,6 +448,8 @@ impl AsyncPort for BroadcastPort {
 pub struct MultiplexPort {
     ports: Vec<Box<dyn AsyncPort>>,
     endpoint_name: String,
+    /// Where the next round of polling starts, so no port is starved.
+    next: usize,
 }
 
 impl MultiplexPort {
@@ -413,6 +457,7 @@ impl MultiplexPort {
         Self {
             ports: Vec::new(),
             endpoint_name: name.into(),
+            next: 0,
         }
     }
 
@@ -426,30 +471,54 @@ impl MultiplexPort {
         self.ports.len()
     }
 
-    /// Poll all ports and return the first available message.
-    /// Uses a round-robin timeout approach across all ports.
+    /// Wait for a message from whichever port has one first.
+    ///
+    /// Ports are checked in turn with a zero timeout, about once a
+    /// millisecond, so a custom port must return a ready message on a zero
+    /// timeout. Returns `Ok(None)` when no port is active any more. Cancel safe
+    /// if the ports' `poll` is.
     pub async fn receive_any(&mut self) -> Result<Option<PortMessage>, PortError> {
-        if self.ports.is_empty() {
+        let count = self.ports.len();
+        if count == 0 {
             return Err(PortError::Closed);
         }
-        let per_port = Duration::from_millis(50);
-        for port in &mut self.ports {
-            if let Ok(Some(msg)) = port.poll(per_port).await {
-                return Ok(Some(msg));
+        loop {
+            let (mut live, mut failed) = (false, None);
+            for k in 0..count {
+                let i = (self.next + k) % count;
+                let port = &mut self.ports[i];
+                if !port.is_active() {
+                    continue;
+                }
+                match port.poll(Duration::ZERO).await {
+                    Ok(Some(msg)) => {
+                        self.next = (i + 1) % count;
+                        return Ok(Some(msg));
+                    }
+                    Ok(None) => live |= port.is_active(),
+                    Err(e) => failed = Some(e),
+                }
             }
-        }
-        // Fall back to blocking on the first active port.
-        for port in &mut self.ports {
-            if port.is_active() {
-                return port.receive().await;
+            if !live {
+                return failed.map_or(Ok(None), Err);
             }
+            tokio::time::sleep(RETRY).await;
         }
-        Ok(None)
     }
 }
 
+/// How often waiting ports try again.
+const RETRY: Duration = Duration::from_millis(1);
+
 #[async_trait]
 impl AsyncPort for MultiplexPort {
+    fn try_send(&mut self, message: PortMessage) -> Result<Option<PortMessage>, PortError> {
+        match self.ports.iter_mut().find(|p| p.is_active()) {
+            Some(port) => port.try_send(message),
+            None => Err(PortError::Closed),
+        }
+    }
+
     async fn send(&mut self, message: PortMessage) -> Result<(), PortError> {
         // Send to the first active port.
         for port in &mut self.ports {
@@ -465,16 +534,9 @@ impl AsyncPort for MultiplexPort {
     }
 
     async fn poll(&mut self, timeout: Duration) -> Result<Option<PortMessage>, PortError> {
-        if self.ports.is_empty() {
-            return Err(PortError::Closed);
-        }
-        let per_port = timeout / self.ports.len().max(1) as u32;
-        for port in &mut self.ports {
-            if let Ok(Some(msg)) = port.poll(per_port).await {
-                return Ok(Some(msg));
-            }
-        }
-        Ok(None)
+        tokio::time::timeout(timeout, self.receive_any())
+            .await
+            .unwrap_or(Ok(None))
     }
 
     fn is_active(&self) -> bool {
@@ -505,7 +567,12 @@ pub enum OverflowStrategy {
     Refuse,
 }
 
-/// Wraps any [`AsyncPort`] with a local `VecDeque` buffer and overflow protection.
+/// An outgoing queue in front of any [`AsyncPort`].
+///
+/// `send` never waits: what the inner port cannot take yet is queued, and the
+/// overflow strategy applies when the queue is full. Queued messages move on
+/// during later `send`, `receive`, `poll` or [`BufferedPort::flush`] calls; there is
+/// no background task. Incoming messages come straight from the inner port.
 pub struct BufferedPort {
     inner: Box<dyn AsyncPort>,
     buffer: std::collections::VecDeque<PortMessage>,
@@ -519,11 +586,69 @@ impl BufferedPort {
     pub fn new(inner: Box<dyn AsyncPort>, capacity: usize, strategy: OverflowStrategy) -> Self {
         Self {
             inner,
-            buffer: std::collections::VecDeque::with_capacity(capacity),
+            buffer: std::collections::VecDeque::new(),
             capacity,
             strategy,
             dropped: 0,
             stats: PortStats::new(),
+        }
+    }
+
+    /// Hand over as much of the queue as the inner port takes right now.
+    fn push_ready(&mut self) -> Result<(), PortError> {
+        while let Some(front) = self.buffer.front() {
+            if self.inner.try_send(front.clone())?.is_some() {
+                break;
+            }
+            self.buffer.pop_front();
+            self.count_sent();
+        }
+        Ok(())
+    }
+
+    fn count_sent(&mut self) {
+        self.stats.sent += 1;
+        self.stats.last_activity = Some(now_millis());
+    }
+
+    fn count_dropped(&mut self, n: u64) {
+        self.dropped += n;
+        self.stats.dropped += n;
+    }
+
+    /// Wait until the whole queue has been handed to the inner port.
+    pub async fn flush(&mut self) -> Result<(), PortError> {
+        loop {
+            self.push_ready()?;
+            if self.buffer.is_empty() {
+                return Ok(());
+            }
+            tokio::time::sleep(RETRY).await;
+        }
+    }
+
+    /// Wait for an incoming message while still moving the queue on.
+    async fn next_incoming(&mut self) -> Result<Option<PortMessage>, PortError> {
+        loop {
+            // A send failure is reported by `send` and `flush`; it must not
+            // hide messages that are waiting to be received.
+            let failed = self.push_ready().is_err();
+            if !self.inner.is_active() {
+                return Ok(None);
+            }
+            let result = if self.buffer.is_empty() || failed {
+                self.inner.receive().await
+            } else {
+                match self.inner.poll(RETRY).await {
+                    Ok(None) => continue,
+                    other => other,
+                }
+            };
+            if let Ok(Some(_)) = &result {
+                self.stats.received += 1;
+                self.stats.last_activity = Some(now_millis());
+            }
+            return result;
         }
     }
 
@@ -545,73 +670,69 @@ impl BufferedPort {
 
 #[async_trait]
 impl AsyncPort for BufferedPort {
-    async fn send(&mut self, message: PortMessage) -> Result<(), PortError> {
+    /// Never returns the message: it is sent, queued, dropped or refused.
+    fn try_send(&mut self, message: PortMessage) -> Result<Option<PortMessage>, PortError> {
+        self.push_ready()?;
+        let message = if self.buffer.is_empty() {
+            match self.inner.try_send(message)? {
+                None => {
+                    self.count_sent();
+                    return Ok(None);
+                }
+                Some(m) => m,
+            }
+        } else {
+            message
+        };
         if self.buffer.len() < self.capacity {
             self.buffer.push_back(message);
-            self.stats.sent += 1;
-            self.stats.last_activity = Some(now_millis());
-            Ok(())
-        } else {
-            match self.strategy {
-                OverflowStrategy::DropOldest => {
-                    self.buffer.pop_front();
+            return Ok(None);
+        }
+        match self.strategy {
+            OverflowStrategy::DropOldest => {
+                if self.buffer.pop_front().is_some() {
                     self.buffer.push_back(message);
-                    self.dropped += 1;
-                    self.stats.dropped += 1;
-                    self.stats.sent += 1;
-                    self.stats.last_activity = Some(now_millis());
-                    Ok(())
                 }
-                OverflowStrategy::DropNewest => {
-                    // Drop the incoming message.
-                    self.dropped += 1;
-                    self.stats.dropped += 1;
-                    Ok(())
-                }
-                OverflowStrategy::Refuse => {
-                    self.stats.errors += 1;
-                    Err(PortError::Full)
-                }
+                self.count_dropped(1);
+            }
+            OverflowStrategy::DropNewest => self.count_dropped(1),
+            OverflowStrategy::Refuse => {
+                self.stats.errors += 1;
+                return Err(PortError::Full);
             }
         }
+        Ok(None)
+    }
+
+    async fn send(&mut self, message: PortMessage) -> Result<(), PortError> {
+        self.try_send(message).map(|_| ())
     }
 
     async fn receive(&mut self) -> Result<Option<PortMessage>, PortError> {
-        if let Some(msg) = self.buffer.pop_front() {
-            self.stats.received += 1;
-            self.stats.last_activity = Some(now_millis());
-            Ok(Some(msg))
-        } else if self.inner.is_active() {
-            let result = self.inner.receive().await;
-            if result.is_ok() {
-                self.stats.received += 1;
-                self.stats.last_activity = Some(now_millis());
-            }
-            result
-        } else {
-            Ok(None)
-        }
+        self.next_incoming().await
     }
 
     async fn poll(&mut self, timeout: Duration) -> Result<Option<PortMessage>, PortError> {
-        if let Some(msg) = self.buffer.pop_front() {
-            self.stats.received += 1;
-            self.stats.last_activity = Some(now_millis());
-            return Ok(Some(msg));
+        if timeout.is_zero() {
+            // Do not let an expired timer skip a message that is ready.
+            let _ = self.push_ready();
+            if !self.inner.is_active() {
+                return Ok(None);
+            }
+            let result = self.inner.poll(timeout).await;
+            if let Ok(Some(_)) = &result {
+                self.stats.received += 1;
+                self.stats.last_activity = Some(now_millis());
+            }
+            return result;
         }
-        if !self.inner.is_active() {
-            return Ok(None);
-        }
-        let result = self.inner.poll(timeout).await;
-        if let Ok(Some(_)) = &result {
-            self.stats.received += 1;
-            self.stats.last_activity = Some(now_millis());
-        }
-        result
+        tokio::time::timeout(timeout, self.next_incoming())
+            .await
+            .unwrap_or(Ok(None))
     }
 
     fn is_active(&self) -> bool {
-        self.inner.is_active() || !self.buffer.is_empty()
+        self.inner.is_active()
     }
 
     fn endpoint(&self) -> &str {
@@ -619,6 +740,9 @@ impl AsyncPort for BufferedPort {
     }
 
     async fn close(&mut self) -> Result<(), PortError> {
+        // Call `flush` first to wait for delivery; what is left is dropped.
+        let _ = self.push_ready();
+        self.count_dropped(self.buffer.len() as u64);
         self.buffer.clear();
         self.inner.close().await
     }
@@ -1023,62 +1147,83 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_send_and_receive() {
-        let (ch, _other) = ChannelPort::pair(8);
+        let (ch, mut other) = ChannelPort::pair(8);
         let mut bp = BufferedPort::new(Box::new(ch), 16, OverflowStrategy::Refuse);
         bp.send(PortMessage::new("s", "buf-msg")).await.unwrap();
-        assert_eq!(bp.buffered_count(), 1);
-        let msg = bp.receive().await.unwrap().unwrap();
-        assert_eq!(msg.content, "buf-msg");
         assert_eq!(bp.buffered_count(), 0);
+        let msg = other.receive().await.unwrap().unwrap();
+        assert_eq!(msg.content, "buf-msg");
     }
 
     #[tokio::test]
     async fn buffered_multiple_messages() {
-        let (ch, _other) = ChannelPort::pair(16);
+        let (ch, mut other) = ChannelPort::pair(2);
         let mut bp = BufferedPort::new(Box::new(ch), 32, OverflowStrategy::Refuse);
         for i in 0..5 {
             bp.send(PortMessage::new("s", format!("m{i}")))
                 .await
                 .unwrap();
         }
-        assert_eq!(bp.buffered_count(), 5);
+        assert_eq!(bp.buffered_count(), 3);
         for i in 0..5 {
-            let msg = bp.receive().await.unwrap().unwrap();
-            assert_eq!(msg.content, format!("m{i}"));
+            let msg = tokio::join!(
+                other.receive(),
+                tokio::time::timeout(Duration::from_millis(5), bp.flush())
+            )
+            .0;
+            assert_eq!(msg.unwrap().unwrap().content, format!("m{i}"));
         }
     }
 
     #[tokio::test]
     async fn buffered_overflow_drop_oldest() {
-        let (ch, _other) = ChannelPort::pair(16);
+        let (ch, mut other) = ChannelPort::pair(1);
         let mut bp = BufferedPort::new(Box::new(ch), 2, OverflowStrategy::DropOldest);
+        bp.send(PortMessage::new("s", "in-flight")).await.unwrap();
         bp.send(PortMessage::new("s", "first")).await.unwrap();
         bp.send(PortMessage::new("s", "second")).await.unwrap();
         bp.send(PortMessage::new("s", "third")).await.unwrap();
         assert_eq!(bp.buffered_count(), 2);
         assert_eq!(bp.dropped(), 1);
-        // "first" should have been dropped.
-        let msg = bp.receive().await.unwrap().unwrap();
-        assert_eq!(msg.content, "second");
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let msg = tokio::join!(
+                other.receive(),
+                tokio::time::timeout(Duration::from_millis(5), bp.flush())
+            )
+            .0;
+            seen.push(msg.unwrap().unwrap().content);
+        }
+        assert_eq!(seen, ["in-flight", "second", "third"]);
     }
 
     #[tokio::test]
     async fn buffered_overflow_drop_newest() {
-        let (ch, _other) = ChannelPort::pair(16);
+        let (ch, mut other) = ChannelPort::pair(1);
         let mut bp = BufferedPort::new(Box::new(ch), 2, OverflowStrategy::DropNewest);
+        bp.send(PortMessage::new("s", "in-flight")).await.unwrap();
         bp.send(PortMessage::new("s", "first")).await.unwrap();
         bp.send(PortMessage::new("s", "second")).await.unwrap();
         bp.send(PortMessage::new("s", "third")).await.unwrap();
         assert_eq!(bp.buffered_count(), 2);
         assert_eq!(bp.dropped(), 1);
-        let msg = bp.receive().await.unwrap().unwrap();
-        assert_eq!(msg.content, "first");
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let msg = tokio::join!(
+                other.receive(),
+                tokio::time::timeout(Duration::from_millis(5), bp.flush())
+            )
+            .0;
+            seen.push(msg.unwrap().unwrap().content);
+        }
+        assert_eq!(seen, ["in-flight", "first", "second"]);
     }
 
     #[tokio::test]
     async fn buffered_overflow_refuse() {
-        let (ch, _other) = ChannelPort::pair(16);
+        let (ch, _other) = ChannelPort::pair(1);
         let mut bp = BufferedPort::new(Box::new(ch), 2, OverflowStrategy::Refuse);
+        bp.send(PortMessage::new("s", "in-flight")).await.unwrap();
         bp.send(PortMessage::new("s", "a")).await.unwrap();
         bp.send(PortMessage::new("s", "b")).await.unwrap();
         let err = bp.send(PortMessage::new("s", "c")).await.unwrap_err();
@@ -1088,22 +1233,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffered_poll_from_buffer() {
-        let (ch, _other) = ChannelPort::pair(8);
+    async fn buffered_poll_from_inner() {
+        let (ch, mut other) = ChannelPort::pair(8);
         let mut bp = BufferedPort::new(Box::new(ch), 16, OverflowStrategy::Refuse);
-        bp.send(PortMessage::new("s", "polled")).await.unwrap();
+        other.send(PortMessage::new("s", "polled")).await.unwrap();
         let msg = bp.poll(Duration::from_millis(10)).await.unwrap().unwrap();
         assert_eq!(msg.content, "polled");
     }
 
     #[tokio::test]
     async fn buffered_close_clears_buffer() {
-        let (ch, _other) = ChannelPort::pair(8);
+        let (ch, _other) = ChannelPort::pair(1);
         let mut bp = BufferedPort::new(Box::new(ch), 16, OverflowStrategy::Refuse);
+        bp.send(PortMessage::new("s", "in-flight")).await.unwrap();
         bp.send(PortMessage::new("s", "x")).await.unwrap();
         assert_eq!(bp.buffered_count(), 1);
         bp.close().await.unwrap();
         assert_eq!(bp.buffered_count(), 0);
+        assert_eq!(bp.dropped(), 1);
     }
 
     #[tokio::test]
@@ -1123,11 +1270,12 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_stats() {
-        let (ch, _other) = ChannelPort::pair(8);
+        let (ch, mut other) = ChannelPort::pair(8);
         let mut bp = BufferedPort::new(Box::new(ch), 16, OverflowStrategy::Refuse);
         bp.send(PortMessage::new("s", "a")).await.unwrap();
         bp.send(PortMessage::new("s", "b")).await.unwrap();
         assert_eq!(bp.stats().sent, 2);
+        other.send(PortMessage::new("o", "c")).await.unwrap();
         bp.receive().await.unwrap();
         assert_eq!(bp.stats().received, 1);
     }

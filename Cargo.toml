@@ -1,6 +1,8 @@
 [package]
 name = "lau-port-v2"
-version = "0.1.0"
+version = "0.2.0"
+repository = "https://github.com/SuperInstance/lau-port-v2"
+exclude = ["AGENT.md", "memory/"]
 edition = "2021"
 description = "Async-native port system replacing blocking_lock() deadlock risk"
 license = "MIT"
