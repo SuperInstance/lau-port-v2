@@ -10,8 +10,8 @@
 //! - [`MultiplexPort`] — poll multiple ports from one interface
 //! - [`BufferedPort`] — overflow-protected buffer wrapper
 
-use std::collections::HashMap;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -640,7 +640,10 @@ mod tests {
         assert_eq!(PortError::Timeout.to_string(), "operation timed out");
         assert!(PortError::Io("disk".into()).to_string().contains("disk"));
         assert_eq!(PortError::Full.to_string(), "port is full");
-        assert_eq!(PortError::Disconnected.to_string(), "remote end disconnected");
+        assert_eq!(
+            PortError::Disconnected.to_string(),
+            "remote end disconnected"
+        );
     }
 
     #[test]
@@ -759,10 +762,10 @@ mod tests {
     async fn channel_port_receive_none_when_closed() {
         let (mut a, b) = ChannelPort::pair(4);
         drop(b); // Close the other end
-        // Send will fail because receiver is gone
-        // But the channel may still have capacity—send succeeds until the sender detects closure.
-        // Actually, with mpsc, send succeeds as long as the channel has capacity even if receiver is dropped.
-        // Let's drain and then try to receive.
+                 // Send will fail because receiver is gone
+                 // But the channel may still have capacity—send succeeds until the sender detects closure.
+                 // Actually, with mpsc, send succeeds as long as the channel has capacity even if receiver is dropped.
+                 // Let's drain and then try to receive.
         let result = a.receive().await.unwrap();
         assert!(result.is_none());
     }
@@ -814,7 +817,9 @@ mod tests {
     async fn channel_port_multiple_messages() {
         let (mut a, mut b) = ChannelPort::pair(32);
         for i in 0..10 {
-            a.send(PortMessage::new("a", format!("msg-{i}"))).await.unwrap();
+            a.send(PortMessage::new("a", format!("msg-{i}")))
+                .await
+                .unwrap();
         }
         for i in 0..10 {
             let msg = b.receive().await.unwrap().unwrap();
@@ -855,7 +860,9 @@ mod tests {
         let mut rx1 = bp.subscribe();
         let mut rx2 = bp.subscribe();
         let mut rx3 = bp.subscribe();
-        bp.send(PortMessage::new("sys", "broadcast!")).await.unwrap();
+        bp.send(PortMessage::new("sys", "broadcast!"))
+            .await
+            .unwrap();
         assert_eq!(rx1.recv().await.unwrap().content, "broadcast!");
         assert_eq!(rx2.recv().await.unwrap().content, "broadcast!");
         assert_eq!(rx3.recv().await.unwrap().content, "broadcast!");
@@ -1030,7 +1037,9 @@ mod tests {
         let (ch, _other) = ChannelPort::pair(16);
         let mut bp = BufferedPort::new(Box::new(ch), 32, OverflowStrategy::Refuse);
         for i in 0..5 {
-            bp.send(PortMessage::new("s", format!("m{i}"))).await.unwrap();
+            bp.send(PortMessage::new("s", format!("m{i}")))
+                .await
+                .unwrap();
         }
         assert_eq!(bp.buffered_count(), 5);
         for i in 0..5 {
@@ -1139,7 +1148,10 @@ mod tests {
         let mut broadcaster = BroadcastPort::new("hub");
         let mut sub_rx = broadcaster.subscribe();
 
-        sender.send(PortMessage::new("client", "hello")).await.unwrap();
+        sender
+            .send(PortMessage::new("client", "hello"))
+            .await
+            .unwrap();
         let msg = receiver.receive().await.unwrap().unwrap();
         broadcaster.send(msg).await.unwrap();
         let broadcast_msg = sub_rx.recv().await.unwrap();
@@ -1151,8 +1163,16 @@ mod tests {
         let (a1, mut b1) = ChannelPort::pair(8);
         let (a2, mut b2) = ChannelPort::pair(8);
         let mut mx = MultiplexPort::new("mx");
-        mx.add_port(Box::new(BufferedPort::new(Box::new(a1), 16, OverflowStrategy::DropOldest)));
-        mx.add_port(Box::new(BufferedPort::new(Box::new(a2), 16, OverflowStrategy::DropOldest)));
+        mx.add_port(Box::new(BufferedPort::new(
+            Box::new(a1),
+            16,
+            OverflowStrategy::DropOldest,
+        )));
+        mx.add_port(Box::new(BufferedPort::new(
+            Box::new(a2),
+            16,
+            OverflowStrategy::DropOldest,
+        )));
         b1.send(PortMessage::new("b1", "from-1")).await.unwrap();
         b2.send(PortMessage::new("b2", "from-2")).await.unwrap();
         let msg = mx.receive().await.unwrap().unwrap();
@@ -1164,7 +1184,9 @@ mod tests {
         let (mut a, mut b) = ChannelPort::pair(256);
         let count = 100u64;
         for i in 0..count {
-            a.send(PortMessage::new("a", format!("stress-{i}"))).await.unwrap();
+            a.send(PortMessage::new("a", format!("stress-{i}")))
+                .await
+                .unwrap();
         }
         for i in 0..count {
             let msg = b.receive().await.unwrap().unwrap();
@@ -1179,7 +1201,9 @@ mod tests {
         let mut bp = BroadcastPort::new("stress");
         let mut subs: Vec<mpsc::Receiver<PortMessage>> = (0..5).map(|_| bp.subscribe()).collect();
         for i in 0..20 {
-            bp.send(PortMessage::new("src", format!("msg-{i}"))).await.unwrap();
+            bp.send(PortMessage::new("src", format!("msg-{i}")))
+                .await
+                .unwrap();
         }
         for sub in &mut subs {
             for i in 0..20 {
@@ -1254,7 +1278,10 @@ mod tests {
         let (inner_a, mut inner_b) = ChannelPort::pair(8);
         let mut bp = BufferedPort::new(Box::new(inner_a), 4, OverflowStrategy::Refuse);
         // Buffer is empty, so receive should delegate to inner port.
-        inner_b.send(PortMessage::new("ib", "inner-msg")).await.unwrap();
+        inner_b
+            .send(PortMessage::new("ib", "inner-msg"))
+            .await
+            .unwrap();
         let msg = bp.receive().await.unwrap().unwrap();
         assert_eq!(msg.content, "inner-msg");
     }
